@@ -68,6 +68,14 @@ hyperfine --warmup 1 --runs 5 -N \
   -L sol Solution11,Solution13,Solution14 -L threads 16,32 \
   -n '{sol} {threads}T' \
   'java --class-path target/average-1.0.0-SNAPSHOT.jar dev.morling.onebrc.{sol} {threads}'
+hyperfine --warmup 1 --runs 5 -N \
+  -L sol Solution14,Solution15 -L threads 16,32 \
+  -n '{sol} {threads}T' \
+  'java --class-path target/average-1.0.0-SNAPSHOT.jar dev.morling.onebrc.{sol} {threads}'
+
+# 参考：上位解（GraalVM がないので、各 calculate_average_*.sh の JVM モードのオプションで実行）
+hyperfine --warmup 1 --runs 5 -N \
+  -n artsiomkorzun 'java --enable-preview -Xmx128m -XX:+UseSerialGC -XX:-TieredCompilation --class-path target/average-1.0.0-SNAPSHOT.jar dev.morling.onebrc.CalculateAverage_artsiomkorzun'
 ```
 
 | 実装 | 平均 [s] | 最速 [s] | 最遅 [s] | user [s] | system [s] | 倍率 |
@@ -87,6 +95,7 @@ hyperfine --warmup 1 --runs 5 -N \
 | Solution12 | 1.315 ± 0.059 | 1.260 | 1.390 | 35.440 | 2.165 | 72.75 |
 | Solution13 | 1.480 ± 0.092 | 1.395 | 1.631 | 37.053 | 1.680 | 64.64 |
 | Solution14 | 1.015 ± 0.025 | 0.977 | 1.044 | 23.510 | 3.571 | 94.25 |
+| Solution15 | 0.682 ± 0.023 | 0.646 | 0.708 | 16.034 | 0.289 | 140.26 |
 
 - baseline：`user` ≈ 経過時間なので、1コアだけで処理している（32スレッド中31スレッドは空いている）
 - 処理速度は約 144 MB/秒（約 1,050 万行/秒）。ディスクではなく、1行ごとの文字列解析と集計が遅い
@@ -151,6 +160,12 @@ hyperfine --warmup 1 --runs 5 -N \
   - 命令数は約 255 → 167 に減った。`Arrays.equals` の呼び出しと、別の `byte[]` を読みに行く処理がなくなった分。Solution6（約 367）の半分以下になった
   - IPC は 1.80 → 2.22 に戻ったが、Solution11 の 3.36 には届いていない。次の行の開始位置が前の行の計算結果を待つ「依存の鎖」が残っていると考えられる（未検証）。複数の行を同時に処理すると改善する可能性がある
   - 16 スレッド（1.032 秒）から 32 スレッド（1.015 秒）にしてもほとんど速くならず、32 スレッドでは system が 1.6 秒 → 3.6 秒に増えた。解析ループが速くなったので、`read` によるコピーやメモリの帯域が効き始めている可能性がある（未検証）。mmap に戻すと効くかもしれない
+- Solution15：Solution14 の解析ループはそのままで、読み込みを mmap + `Unsafe` にした（Solution8 と同じ方式）。`read` で `byte[]` にコピーするのをやめ、`FileChannel.map` で担当範囲を 1GB ずつマップし、`UNSAFE.getLong(アドレス)` で直接読む。マップの終わりより先に 128 バイト余分にマップしておき、マップの終わりをまたぐ行もそのまま16バイト単位で読めるようにした。ファイルの末尾だけはその先にデータがないので、最後の数行を余白付きのメモリ（`UNSAFE.allocateMemory`）にコピーしてから同じループで読む。16バイト以上の地点名の比較は、Solution8 と同じ1バイトずつのループにした。Solution14 から約 0.32 秒（32%）短縮（同じ hyperfine で続けて測った Solution14 は 1.002 ± 0.025 秒、16 スレッドでは 1.051 → 0.787 秒）
+  - 処理速度は約 20.2 GB/秒（約 14.7 億行/秒）。1秒を安定して切った
+  - system は 3.18 秒 → 0.29 秒とほぼなくなった。`read` によるカーネルから `byte[]` へのコピーがなくなった分
+  - user も 22.9 秒 → 16.0 秒と大きく減った。1行あたりの命令数は約 173 → 137 に減り（`VarHandle` の範囲チェックや、バッファの末尾で切れた行のコピーがなくなったためと考えられる）、IPC も 2.29 → 2.60 に上がった（カーネルがコピーしたデータをもう一度読む、という余計なメモリのやり取りがなくなったためと考えられる。未検証）
+  - Solution7 / 8 で mmap が遅かったのは、解析ループが重く（1行あたり約 120 サイクル）、コピーが全体の 3% しかなかったため。ループが約 53 サイクルまで速くなったことで、コピーの割合が大きくなり、mmap が効くようになった。最適化は「重い部分から」の順番が大事
+  - 参考：上位解を JVM モードで測ると、artsiomkorzun は 0.555 ± 0.028 秒（user 13.1 秒、system 0.45 秒）。差は約 1.2 倍で、user の差（16.0 秒と 13.1 秒）が主。ほかの上位解は thomaswue 0.730 秒、merykitty 0.729 秒、royvanrijn 0.694 秒（Solution14 と同じ日に計測）
 
 ### CPU カウンタ（perf stat）
 
@@ -171,6 +186,7 @@ perf stat -r 3 -e task-clock,cycles:u,instructions:u,branches:u,branch-misses:u 
 | Solution12 | 約 244 | 約 37 | 約 1.39 | 約 130 | 1.88 |
 | Solution13 | 約 255 | 約 39 | 約 1.38 | 約 141 | 1.81 |
 | Solution14 | 約 167 | 約 19 | 約 0.06 | 約 75 | 2.22 |
+| Solution15 | 約 137 | 約 11 | 約 0.06 | 約 53 | 2.60 |
 
 計測値
 
@@ -182,6 +198,7 @@ perf stat -r 3 -e task-clock,cycles:u,instructions:u,branches:u,branch-misses:u 
 | Solution12 | 26,053.14 | 129,834,469,069 | 243,884,326,378 | 36,767,882,259 | 1,387,426,923 |
 | Solution13 | 27,976.23 | 140,588,988,117 | 255,122,401,615 | 39,456,525,591 | 1,380,390,703 |
 | Solution14 | 15,280.63 | 75,341,880,543 | 167,374,263,406 | 18,504,223,935 | 55,866,791 |
+| Solution15 | 10,270.75 | 52,837,723,679 | 137,360,462,383 | 11,071,196,633 | 56,620,950 |
 
 - IPC は instructions ÷ cycles
 - Solution6 の値は Solution10 と同じ日に続けて測ったもの（「調査：Solution6を8/16/32スレッドで計測した結果」の 16 スレッドの値とは別の回）
@@ -189,6 +206,7 @@ perf stat -r 3 -e task-clock,cycles:u,instructions:u,branches:u,branch-misses:u 
 - Solution12 は Solution6 / Solution11 と同じ日に続けて測った。そのときの Solution11 は命令数約 360、分岐予測の失敗約 1.09 回、サイクル数約 105、IPC 3.42 で、Solution12 の説明の比較はこの値を使っている
 - Solution13 は Solution11 / Solution12 と同じ日に続けて測った（Solution12 から約 3 週間後）。そのときの Solution11 / Solution12 は命令数約 363 / 248、分岐予測の失敗約 1.11 / 1.40 回、サイクル数約 108 / 134、IPC 3.37 / 1.85 で、Solution13 の説明の比較はこの値を使っている
 - Solution14 は Solution11 / Solution13 と同じ日に続けて測った。そのときの Solution11 / Solution13 は命令数約 360 / 255、分岐予測の失敗約 1.11 / 1.38 回、サイクル数約 107 / 142、IPC 3.36 / 1.80 で、Solution14 の説明の比較はこの値を使っている。Solution14 だけカウンタの ± が 2.6〜9.7% と大きめだった
+- Solution15 は Solution14 と同じ日に続けて測った。そのときの Solution14 は命令数約 173、分岐数約 20、サイクル数約 75、IPC 2.29 で、上の表の Solution14（167 / 19 / 75 / 2.22）とほぼ同じ。Solution15 の説明の比較はこの同じ回の値を使っている
 
 ## 調査：mmap が遅い原因（Solution6〜8）
 
