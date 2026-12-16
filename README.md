@@ -64,6 +64,10 @@ hyperfine --warmup 1 --runs 5 -N \
   -L sol Solution11,Solution12,Solution13 -L threads 16,32 \
   -n '{sol} {threads}T' \
   'java --class-path target/average-1.0.0-SNAPSHOT.jar dev.morling.onebrc.{sol} {threads}'
+hyperfine --warmup 1 --runs 5 -N \
+  -L sol Solution11,Solution13,Solution14 -L threads 16,32 \
+  -n '{sol} {threads}T' \
+  'java --class-path target/average-1.0.0-SNAPSHOT.jar dev.morling.onebrc.{sol} {threads}'
 ```
 
 | 実装 | 平均 [s] | 最速 [s] | 最遅 [s] | user [s] | system [s] | 倍率 |
@@ -82,6 +86,7 @@ hyperfine --warmup 1 --runs 5 -N \
 | Solution11 | 1.246 ± 0.017 | 1.226 | 1.267 | 34.640 | 1.532 | 76.77 |
 | Solution12 | 1.315 ± 0.059 | 1.260 | 1.390 | 35.440 | 2.165 | 72.75 |
 | Solution13 | 1.480 ± 0.092 | 1.395 | 1.631 | 37.053 | 1.680 | 64.64 |
+| Solution14 | 1.015 ± 0.025 | 0.977 | 1.044 | 23.510 | 3.571 | 94.25 |
 
 - baseline：`user` ≈ 経過時間なので、1コアだけで処理している（32スレッド中31スレッドは空いている）
 - 処理速度は約 144 MB/秒（約 1,050 万行/秒）。ディスクではなく、1行ごとの文字列解析と集計が遅い
@@ -139,6 +144,13 @@ hyperfine --warmup 1 --runs 5 -N \
   - 自分で書いたループの分岐を消しても失敗が減らないので、増えた約 0.3 回の失敗は別の場所で起きている
   - 仮説（Solution14 で検証）：失敗の場所が `Arrays.equals` に移った。`Arrays.equals` の中は地点名の長さで分岐する（8バイトずつ、4バイト、残りを1バイトずつ、など）。Solution11 までは1バイトずつのループを抜ける分岐の履歴に「何回回ったか ＝ 地点名の長さ」が残り、分岐予測器はそれを使って `Arrays.equals` の分岐を当てられていた。Solution12 からは長さを表す分岐がなくなり、`Arrays.equals` の分岐を手がかりなしで予測することになった
   - Solution10 で考えた「予測の失敗は、ランダムな決めごとの数で決まる」と同じ話で、分岐を書き換えても、ランダムな情報（ここでは地点名の長さ）が残っている限り、どこかの分岐で外れる
+- Solution14：Solution13 を基に、地点名の比較も `long` 単位にした。`StationTable` に `names1` / `names2`（`long` の配列）を足し、16バイト未満の地点名は読んだ `long` 2つをそのまま保存する。探すときは `getShort` で `names1[idx] == name1 && names2[idx] == name2` の比較2回だけを行い、長さによる分岐をなくした。16バイト以上の地点名（約2%）だけ、これまでどおり `Arrays.equals` で比べる。地点名に 0 のバイトは含まれないので、短い地点名の `name1` が 0 になることはなく、`names1` が 0 のままの長い地点名のスロットと取り違えない。Solution11 から約 0.30 秒（23%）短縮（同じ hyperfine で続けて測った Solution11 は 1.311 ± 0.084 秒、Solution13 は 1.425 ± 0.038 秒。16 スレッドでは 1.404 / 1.790 → 1.032 秒）
+  - 処理速度は約 13.6 GB/秒（約 9.9 億行/秒）。5回のうち最速は 0.977 秒で、1秒を切った
+  - 分岐予測の失敗は、1行あたり約 1.38 → 0.06 回（−96%）とほぼなくなった。Solution13 の仮説「失敗の場所が `Arrays.equals` に移った」が裏づけられた
+  - Solution11 の約 1.1 回の失敗も、ほとんどは「地点名の長さ」というランダムな情報によるものだった。長さを分岐でなく `long` の比較で処理したので、外れる場所がなくなった
+  - 命令数は約 255 → 167 に減った。`Arrays.equals` の呼び出しと、別の `byte[]` を読みに行く処理がなくなった分。Solution6（約 367）の半分以下になった
+  - IPC は 1.80 → 2.22 に戻ったが、Solution11 の 3.36 には届いていない。次の行の開始位置が前の行の計算結果を待つ「依存の鎖」が残っていると考えられる（未検証）。複数の行を同時に処理すると改善する可能性がある
+  - 16 スレッド（1.032 秒）から 32 スレッド（1.015 秒）にしてもほとんど速くならず、32 スレッドでは system が 1.6 秒 → 3.6 秒に増えた。解析ループが速くなったので、`read` によるコピーやメモリの帯域が効き始めている可能性がある（未検証）。mmap に戻すと効くかもしれない
 
 ### CPU カウンタ（perf stat）
 
@@ -158,6 +170,7 @@ perf stat -r 3 -e task-clock,cycles:u,instructions:u,branches:u,branch-misses:u 
 | Solution11 | 約 361 | 約 58 | 約 1.09 | 約 105 | 3.45 |
 | Solution12 | 約 244 | 約 37 | 約 1.39 | 約 130 | 1.88 |
 | Solution13 | 約 255 | 約 39 | 約 1.38 | 約 141 | 1.81 |
+| Solution14 | 約 167 | 約 19 | 約 0.06 | 約 75 | 2.22 |
 
 計測値
 
@@ -168,12 +181,14 @@ perf stat -r 3 -e task-clock,cycles:u,instructions:u,branches:u,branch-misses:u 
 | Solution11 | 21,299.48 | 104,672,384,088 | 361,378,586,668 | 58,187,658,611 | 1,094,792,955 |
 | Solution12 | 26,053.14 | 129,834,469,069 | 243,884,326,378 | 36,767,882,259 | 1,387,426,923 |
 | Solution13 | 27,976.23 | 140,588,988,117 | 255,122,401,615 | 39,456,525,591 | 1,380,390,703 |
+| Solution14 | 15,280.63 | 75,341,880,543 | 167,374,263,406 | 18,504,223,935 | 55,866,791 |
 
 - IPC は instructions ÷ cycles
 - Solution6 の値は Solution10 と同じ日に続けて測ったもの（「調査：Solution6を8/16/32スレッドで計測した結果」の 16 スレッドの値とは別の回）
 - Solution11 は翌日に Solution6 / Solution10 と続けて測った。そのときの Solution6 / Solution10 は命令数が約 367 / 337、分岐予測の失敗が約 1.40 / 1.42 回で、上の表とほぼ同じ（再現している）。Solution11 の説明にある 337 → 361 などの比較は、この同じ回の値を使っている
 - Solution12 は Solution6 / Solution11 と同じ日に続けて測った。そのときの Solution11 は命令数約 360、分岐予測の失敗約 1.09 回、サイクル数約 105、IPC 3.42 で、Solution12 の説明の比較はこの値を使っている
 - Solution13 は Solution11 / Solution12 と同じ日に続けて測った（Solution12 から約 3 週間後）。そのときの Solution11 / Solution12 は命令数約 363 / 248、分岐予測の失敗約 1.11 / 1.40 回、サイクル数約 108 / 134、IPC 3.37 / 1.85 で、Solution13 の説明の比較はこの値を使っている
+- Solution14 は Solution11 / Solution13 と同じ日に続けて測った。そのときの Solution11 / Solution13 は命令数約 360 / 255、分岐予測の失敗約 1.11 / 1.38 回、サイクル数約 107 / 142、IPC 3.36 / 1.80 で、Solution14 の説明の比較はこの値を使っている。Solution14 だけカウンタの ± が 2.6〜9.7% と大きめだった
 
 ## 調査：mmap が遅い原因（Solution6〜8）
 
